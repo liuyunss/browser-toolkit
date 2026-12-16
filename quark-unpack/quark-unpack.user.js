@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         📦 Quark Unpack - 夸克网盘压缩包一键整理
 // @namespace    https://github.com/liuyunss/browser-toolkit
-// @version      1.0.5
+// @version      1.0.6
 // @description  批量调用夸克网页端在线解压，把压缩包里的视频平铺到当前目录，自动清理中间文件夹与杂物
 // @author       liuyunss
 // @match        https://pan.quark.cn/*
@@ -47,6 +47,8 @@
     'ts', 'm2ts', 'mts', 'rmvb', 'rm', '3gp', 'vob', 'asf', 'f4v', 'divx', 'm2v'
   ];
   const SUBTITLE_EXT = ['srt', 'ass', 'ssa', 'vtt', 'sub', 'idx'];
+  // 兜底清理时判断「文件夹里还有没有视频」用的宽口径，避免误删用户配置外的视频
+  const SAFE_VIDEO_EXT = new Set(DEFAULT_VIDEO_EXT.concat(['m3u8', 'strm']));
 
   // 清理模式：default / keepArchives / keepAll
   const CLEAN_MODES = {
@@ -148,6 +150,42 @@
       else if (subs.has(e)) out.subtitle++;
       else out.other++;
     });
+    return out;
+  }
+
+  /** 文件夹里是否还有视频（递归；用宽口径扩展名，防止误删） */
+  async function dirHasVideo(fid, depth) {
+    checkAbort();
+    if (depth > MAX_DEPTH) return false;
+    for (const it of await listDir(fid)) {
+      if (it.dir) {
+        if (await dirHasVideo(it.fid, depth + 1)) return true;
+      } else if (SAFE_VIDEO_EXT.has(extOf(it.file_name))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * 兜底清理：当前目录里名字像解压产物、且已经没有视频的文件夹。
+   * 覆盖「之前手动解压留下的文件夹」「fid 未变导致没被识别为本轮产物」的情况。
+   */
+  async function sweepLeftoverDirs(items, groups) {
+    const stems = groups.map((g) => normKey(g.main.file_name)).filter(Boolean);
+    const out = [];
+    for (const d of items.filter((x) => x.dir)) {
+      checkAbort();
+      const name = String(d.file_name);
+      const looksLikeOutput = stems.some((k) => nameMatches(k, name)) ||
+        /\d|4k|1080|720|完结|全集|全\d|第.+集|\[.*\]|【.*】/i.test(name);
+      if (!looksLikeOutput) continue;
+      if (await dirHasVideo(d.fid, 1)) {
+        log('文件夹仍有视频，保留不删：' + name, 'warn');
+        continue;
+      }
+      out.push(d);
+    }
     return out;
   }
 
@@ -797,24 +835,42 @@
 
       // --- 6. 清理（全部进回收站，可恢复） ---
       if (mode !== 'keepAll') {
-        const foldersToDelete = ctx.folders.slice().reverse().map((x) => x.fid);
+        // 兜底清理：之前手动解压留下的、或 fid 未变没被识别为本轮产物的文件夹
+        const swept = await sweepLeftoverDirs(before, okGroups);
+        const folderMap = new Map();
+        ctx.folders.forEach((d) => folderMap.set(d.fid, d));
+        swept.forEach((d) => folderMap.set(d.fid, d));
+        const foldersToDelete = Array.from(folderMap.values()).reverse().map((x) => x.fid);
         const othersToDelete = ctx.others.map((x) => x.fid);
         const toDelete = othersToDelete.concat(foldersToDelete);
         if (toDelete.length) {
           await deleteItems(toDelete);
-          log('中间产物已移入回收站：' + toDelete.length + ' 项', 'ok');
+          log('中间文件夹与杂物已移入回收站：' + toDelete.length + ' 项', 'ok');
+        } else {
+          log('本次没有识别到需要清理的文件夹或杂物');
         }
       } else {
-        log('全保留模式：中间文件夹和杂物保持不动');
+        log('全保留模式：中间文件夹和原压缩包都不会删');
       }
 
-      if (mode === 'default' && confirmed.length) {
-        const archiveFids = [];
-        confirmed.forEach((g) => g.parts.forEach((p) => archiveFids.push(p.fid)));
-        await deleteItems(archiveFids);
-        log('原压缩包已移入回收站：' + archiveFids.length + ' 个', 'ok');
+      if (mode === 'default') {
+        const directVideos = freshFiles.filter((f) => isTargetFile(f.file_name, exts, settings.withSubtitles)).length;
+        const hasFlattenedVideo = movable.length + directVideos > 0;
+        // 只要本次确实平铺出了视频，就删除本次成功解压的全部原包，不再依赖文件夹名匹配
+        const archiveGroups = hasFlattenedVideo ? okGroups : confirmed;
+        if (archiveGroups.length) {
+          const archiveFids = [];
+          archiveGroups.forEach((g) => g.parts.forEach((p) => archiveFids.push(p.fid)));
+          await deleteItems(archiveFids);
+          log('原压缩包已移入回收站：' + archiveFids.length + ' 个（' +
+            (hasFlattenedVideo ? '本次已成功平铺视频' : '产物已确认') + '）', 'ok');
+        } else {
+          log('未能确认产物，原包全部保留', 'warn');
+        }
       }
-      const unconfirmed = okGroups.filter((g) => !confirmed.includes(g));
+      const unconfirmed = mode === 'default' && (movable.length ||
+        freshFiles.some((f) => isTargetFile(f.file_name, exts, settings.withSubtitles)))
+        ? [] : okGroups.filter((g) => !confirmed.includes(g));
       if (unconfirmed.length) {
         unconfirmed.forEach((g) => log('未能确认产物，原包保留：' + g.main.file_name, 'warn'));
       }
@@ -853,13 +909,18 @@
       const taken = new Set(items.map((x) => String(x.file_name).toLowerCase()));
       // 候选产物文件夹：名字含压缩包词干，或名字像「xxx 完结/全xx集/4K」等解压产物
       const archiveStems = state.groups.map((g) => normKey(g.key)).filter(Boolean);
-      const dirs = items.filter((x) => x.dir && (
+      let dirs = items.filter((x) => x.dir && (
         archiveStems.some((k) => nameMatches(k, x.file_name)) ||
         /\d|4k|1080|720|完结|全集|全\d|第.+集|\[.*\]|【.*】/i.test(String(x.file_name))
       ));
       log('发现候选解压文件夹 ' + dirs.length + ' 个');
       if (!dirs.length) {
-        log('没有识别到解压文件夹。若文件夹名不含数字/分辨率等特征，请在「视频扩展名」确认格式后重试', 'warn');
+        // 名字认不出时不再直接放弃：把当前目录所有文件夹都扫一遍
+        log('按名称没识别到产物文件夹，改为扫描当前目录全部文件夹', 'warn');
+        dirs = items.filter((x) => x.dir);
+      }
+      if (!dirs.length) {
+        log('当前目录没有文件夹，无法重新检测', 'warn');
         return;
       }
       const ctx = { exts, withSubs: settings.withSubtitles, targets: [], others: [], folders: [], tooDeep: false };
@@ -882,23 +943,29 @@
         await moveFiles(movable.map((x) => x.fid), state.fid);
         log('已平铺到当前目录：' + movable.length + ' 个', 'ok');
       }
+      const groups = groupArchives(items);
       if (settings.cleanMode !== 'keepAll') {
-        const toDelete = ctx.others.map((x) => x.fid).concat(ctx.folders.slice().reverse().map((x) => x.fid));
+        const swept = await sweepLeftoverDirs(items, groups);
+        const folderMap = new Map();
+        ctx.folders.forEach((d) => folderMap.set(d.fid, d));
+        swept.forEach((d) => folderMap.set(d.fid, d));
+        const toDelete = ctx.others.map((x) => x.fid)
+          .concat(Array.from(folderMap.values()).reverse().map((x) => x.fid));
         if (toDelete.length) {
           await deleteItems(toDelete);
           log('中间文件夹与杂物已移入回收站：' + toDelete.length + ' 项', 'ok');
+        } else {
+          log('本次没有识别到需要清理的文件夹或杂物');
         }
       }
-      // 重新检测也按清理模式处理原压缩包，不再一律保留
+      // 已成功平铺视频时，默认档删除当前目录的全部原压缩包
       if (settings.cleanMode === 'default') {
-        const groups = groupArchives(items);
-        const matched = groups.filter((g) => dirs.some((d) => nameMatches(g.main.file_name, d.file_name)));
-        const archiveFids = matched.reduce((a, g) => a.concat(g.parts.map((p) => p.fid)), []);
-        if (archiveFids.length) {
+        const archiveFids = groups.reduce((a, g) => a.concat(g.parts.map((p) => p.fid)), []);
+        if (movable.length && archiveFids.length) {
           await deleteItems(archiveFids);
-          log('原压缩包已移入回收站：' + archiveFids.length + ' 个', 'ok');
+          log('原压缩包已移入回收站：' + archiveFids.length + ' 个（本次已成功平铺视频）', 'ok');
         } else {
-          log('未能把候选文件夹对应到原压缩包，原包保留（防误删）', 'warn');
+          log('本次没有可平铺的视频，原包保留', 'warn');
         }
       } else if (settings.cleanMode === 'keepArchives') {
         log('保留原压缩包模式：原包不动');
