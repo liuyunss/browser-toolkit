@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         📦 Quark Unpack - 夸克网盘压缩包一键整理
 // @namespace    https://github.com/liuyunss/browser-toolkit
-// @version      1.0.6
+// @version      1.0.7
 // @description  批量调用夸克网页端在线解压，把压缩包里的视频平铺到当前目录，自动清理中间文件夹与杂物
 // @author       liuyunss
 // @match        https://pan.quark.cn/*
@@ -69,7 +69,8 @@
     dryRun: false,
     password: '',
     videoExt: DEFAULT_VIDEO_EXT.join(','),
-    concurrency: 3
+    concurrency: 3,
+    sortBy: 'name'
   }, saved);
 
   if (!CLEAN_MODES[settings.cleanMode]) settings.cleanMode = 'default';
@@ -85,6 +86,8 @@
     sniffFid: '',
     sniffUrl: '',
     groups: [],
+    view: [],                // 展示顺序（{g, i}），i 是 group 在 state.groups 中的稳定索引
+    typeFilter: 'ALL',       // 当前「按类型选」的筛选类型，ALL 表示全部
     lastItems: [],
     autoEntered: new Set(),
     running: false,
@@ -524,6 +527,32 @@
     return Array.from(map.values());
   }
 
+  /** 一个压缩包组的主类型（扩展名大写，如 ZIP / RAR / 7Z） */
+  function groupType(g) {
+    return (extOf(g.main.file_name) || 'FILE').toUpperCase();
+  }
+
+  const SORT_LABELS = { name: '名称', type: '类型', size: '大小' };
+
+  /** 按当前排序方式生成展示顺序；不改动 state.groups 本身，勾选索引保持稳定 */
+  function buildView() {
+    const arr = state.groups.map((g, i) => ({ g, i }));
+    const by = SORT_LABELS[settings.sortBy] ? settings.sortBy : 'name';
+    if (by === 'type') {
+      // 先按类型（扩展名）分组，同类型内按名称
+      arr.sort((a, b) => {
+        const ta = groupType(a.g), tb = groupType(b.g);
+        if (ta !== tb) return ta.localeCompare(tb);
+        return String(a.g.main.file_name).localeCompare(String(b.g.main.file_name), 'zh-CN');
+      });
+    } else if (by === 'size') {
+      arr.sort((a, b) => (Number(b.g.main.size) || 0) - (Number(a.g.main.size) || 0));
+    } else {
+      arr.sort((a, b) => String(a.g.main.file_name).localeCompare(String(b.g.main.file_name), 'zh-CN'));
+    }
+    state.view = arr;
+  }
+
   function isTargetFile(name, exts, withSubs) {
     const e = extOf(name);
     return exts.has(e) || (withSubs && SUBTITLE_EXT.includes(e));
@@ -681,6 +710,36 @@
   }
 
   // ==================== 主流程 ====================
+  /** 用一批目录项更新面板：分组、排序、列表、目录导航、类型统计 */
+  function renderScanResult(items) {
+    state.lastItems = items;
+    state.groups = groupArchives(items);
+    buildView();
+    renderList();
+    renderTypeBar();
+    renderNav();
+    const st = fileTypeStats(items);
+    document.getElementById('qu-summary').textContent =
+      '文件类型：视频 ' + st.video + '｜压缩包 ' + st.archive + ' 个 / ' + state.groups.length + ' 组' +
+      (state.groups.some((g) => g.isVolume) ? '（含分卷）' : '') +
+      '｜字幕 ' + st.subtitle + '｜文件夹 ' + st.folder + '｜其他 ' + st.other;
+  }
+
+  /** 整理完成后自动重扫当前目录，让界面显示最新状态（不整页刷新、不丢失面板） */
+  async function autoRefreshView(label) {
+    if (!state.fid) return;
+    const input = document.getElementById('qu-fid');
+    const before = state.groups.length;
+    try {
+      const items = await listDir(state.fid);
+      renderScanResult(items);
+      const after = state.groups.length;
+      log(label + '界面已自动刷新：压缩包 ' + before + ' → ' + after + ' 组', 'ok');
+    } catch (e) {
+      log(label + '自动刷新失败（可点「重新扫描」）：' + e.message, 'warn');
+    }
+  }
+
   async function scan() {
     checkAbort();
     const input = document.getElementById('qu-fid');
@@ -693,15 +752,7 @@
     input.value = fid;
     state.rawSample = null;
     const items = await listDir(fid);
-    state.lastItems = items;
-    state.groups = groupArchives(items);
-    renderList();
-    renderNav();
-    const st = fileTypeStats(items);
-    document.getElementById('qu-summary').textContent =
-      '文件类型：视频 ' + st.video + '｜压缩包 ' + st.archive + ' 个 / ' + state.groups.length + ' 组' +
-      (state.groups.some((g) => g.isVolume) ? '（含分卷）' : '') +
-      '｜字幕 ' + st.subtitle + '｜文件夹 ' + st.folder + '｜其他 ' + st.other;
+    renderScanResult(items);
     log('扫描完成：' + state.groups.length + ' 组压缩包，请求通道 ' + (state.channel || 'fetch'));
     if (!state.groups.length && autoEnterCurrentDir(items)) return true;
     if (!state.groups.length) {
@@ -781,7 +832,7 @@
 
       // --- 2. 等待云端产物出现（自动轮询，无需手动刷新） ---
       const exts = videoExtSet();
-      log('检测解压产物中（自动轮询，最多 ' + (WAIT_TIMEOUT_MS / 1000) + ' 秒，无需刷新页面）…');
+      log('检测解压产物中（自动轮询，最多 ' + (WAIT_TIMEOUT_MS / 1000) + ' 秒，无需手动操作）…');
       const { dirs: freshDirs, files: freshFiles, probe, timeout } =
         await waitForOutput(beforeFids, okGroups, exts, settings.withSubtitles);
       if (timeout && !freshDirs.length && !freshFiles.length) {
@@ -880,7 +931,8 @@
       log('──────── 整理完成 ────────');
       log('平铺视频 ' + movable.length + ' 个；解压失败 ' + failed.length + ' 个；请求通道 ' + (state.channel || 'fetch'), 'ok');
       if (failed.length) failed.forEach((f) => log('失败明细：' + f.name + ' → ' + f.reason, 'err'));
-      log('点「刷新页面」查看结果；误删可在网盘回收站恢复', 'warn');
+      log('误删可在网盘回收站恢复', 'warn');
+      await autoRefreshView('整理完成，');
     } catch (e) {
       if (e.message === '__ABORT__') log('已手动停止；已完成的操作不会回滚，原包保留策略仍生效', 'warn');
       else log('中断：' + e.message, 'err');
@@ -971,7 +1023,8 @@
         log('保留原压缩包模式：原包不动');
       }
       await verifyCleanup('重新检测');
-      log('检测完成。如页面还显示旧文件，点「刷新页面」查看；误删可在回收站恢复', 'ok');
+      log('检测完成，误删可在回收站恢复', 'ok');
+      await autoRefreshView('检测完成，');
     } catch (e) {
       if (e.message === '__ABORT__') log('已手动停止，已完成的操作不会回滚', 'warn');
       else log('重新检测中断：' + e.message, 'err');
@@ -1011,6 +1064,7 @@
         log('复核清理：又移入回收站 ' + left.length + ' 项', 'ok');
       }
       state.pendingCleanup.clear();
+      await autoRefreshView('复核清理后，');
     } catch (e) {
       log('复核清理中断：' + e.message, 'err');
     } finally {
@@ -1070,17 +1124,48 @@
       box.innerHTML = '<div class="qu-empty">当前目录没有识别到压缩包</div>';
       return;
     }
-    box.innerHTML = state.groups.map((g, i) => {
+    box.innerHTML = state.view.map((v) => {
+      const g = v.g;
       const extra = g.isVolume
         ? '<span class="qu-tag">分卷 ' + g.parts.length + ' 个</span>'
         : '';
       return '<label class="qu-item">' +
-        '<input type="checkbox" data-i="' + i + '" checked>' +
+        '<input type="checkbox" data-i="' + v.i + '" data-type="' + esc(groupType(g)) + '" checked>' +
+        '<span class="qu-type-tag">' + esc(groupType(g)) + '</span>' +
         '<span class="qu-name" title="' + esc(g.main.file_name) + '">' + esc(g.main.file_name) + '</span>' +
         extra +
         '<span class="qu-size">' + fmtSize(g.main.size) + '</span>' +
         '</label>';
     }).join('');
+  }
+
+  /** 按当前目录实际出现的类型生成「按类型选」按钮 */
+  function renderTypeBar() {
+    const bar = document.getElementById('qu-typerow');
+    if (!bar) return;
+    const counts = new Map();
+    state.groups.forEach((g) => {
+      const t = groupType(g);
+      counts.set(t, (counts.get(t) || 0) + 1);
+    });
+    const active = state.typeFilter || 'ALL';
+    let html = '<span>按类型选</span>' +
+      '<button type="button" class="qu-type-btn' + (active === 'ALL' ? ' qu-active' : '') +
+      '" data-type="ALL">全部 ' + state.groups.length + '</button>';
+    Array.from(counts.keys()).sort().forEach((t) => {
+      html += '<button type="button" class="qu-type-btn' + (active === t ? ' qu-active' : '') +
+        '" data-type="' + esc(t) + '">' + esc(t) + ' ' + counts.get(t) + '</button>';
+    });
+    bar.innerHTML = html;
+  }
+
+  /** 选中某个类型的所有包（ALL=全选），并高亮按钮 */
+  function selectType(type) {
+    state.typeFilter = type;
+    document.querySelectorAll('#qu-list input[type=checkbox]').forEach((b) => {
+      b.checked = type === 'ALL' || b.dataset.type === type;
+    });
+    renderTypeBar();
   }
 
   function buildUI() {
@@ -1111,8 +1196,13 @@
       .qu-nav-hint{color:#94a3b8;font-size:11px}
       .qu-selrow{display:flex;align-items:center;gap:6px;color:#64748b;font-size:11px}
       .qu-selrow span{flex:1}
+      .qu-typerow{display:flex;align-items:center;flex-wrap:wrap;gap:5px;color:#94a3b8;font-size:11px}
+      .qu-type-btn{padding:2px 8px;font-size:11px;border-radius:10px;border:1px solid #e2e8f0;background:#fff;color:#475569;cursor:pointer}
+      .qu-type-btn:hover{background:#eff6ff;border-color:#bfdbfe;color:#1d4ed8}
+      .qu-type-btn.qu-active{background:#2563eb;border-color:#2563eb;color:#fff}
       .qu-mini{padding:2px 8px;font-size:11px;border-radius:6px}
       .qu-list{max-height:180px;overflow-y:auto;border:1px solid #f1f5f9;border-radius:9px;background:#f8fafc}
+      .qu-type-tag{background:#f1f5f9;color:#64748b;border-radius:5px;padding:1px 5px;font-size:10px;font-weight:600;white-space:nowrap}
       .qu-item{display:flex;align-items:center;gap:8px;padding:7px 10px;border-bottom:1px solid #f1f5f9;cursor:pointer}
       .qu-item:last-child{border-bottom:0}
       .qu-item:hover{background:#f1f5f9}
@@ -1157,6 +1247,7 @@
           <button type="button" class="qu-btn qu-mini" id="qu-selall">全选</button>
           <button type="button" class="qu-btn qu-mini" id="qu-selnone">全不选</button>
         </div>
+        <div class="qu-typerow" id="qu-typerow"><span>按类型选</span></div>
         <div class="qu-list" id="qu-list"><div class="qu-empty">尚未扫描</div></div>
         <details class="qu-adv">
           <summary>选项</summary>
@@ -1178,6 +1269,13 @@
                 <option value="6">6（最快）</option>
               </select>
             </label>
+            <label>列表排序
+              <select id="qu-sort">
+                <option value="name">按名称</option>
+                <option value="type">按类型（同类型排一起）</option>
+                <option value="size">按大小</option>
+              </select>
+            </label>
             <label><input type="checkbox" id="qu-sub" /> 字幕一并移出来（srt/ass/ssa 等）</label>
             <label><input type="checkbox" id="qu-dry" /> 仅预览，不做任何改动</label>
             <label>统一解压密码
@@ -1194,7 +1292,6 @@
           <button class="qu-btn" id="qu-redetect" title="解压已完成但视频没移出来时，点这里只做整理">重新检测</button>
           <button class="qu-btn" id="qu-recheck" title="清理后复核，删除仍未消失的残留项">复核清理</button>
           <button class="qu-btn" id="qu-stop" disabled>停止</button>
-          <button class="qu-btn" id="qu-reload">刷新页面</button>
         </div>
         <pre class="qu-log" id="qu-log"></pre>
       </div>`;
@@ -1203,6 +1300,7 @@
     // 回填设置
     document.getElementById('qu-mode').value = CLEAN_MODES[settings.cleanMode] ? settings.cleanMode : 'default';
     document.getElementById('qu-conc').value = String(concurrency());
+    document.getElementById('qu-sort').value = SORT_LABELS[settings.sortBy] ? settings.sortBy : 'name';
     document.getElementById('qu-sub').checked = !!settings.withSubtitles;
     document.getElementById('qu-dry').checked = !!settings.dryRun;
     document.getElementById('qu-pwd').value = settings.password || '';
@@ -1216,6 +1314,14 @@
     };
     bind('qu-mode', 'cleanMode', (t) => t.value);
     bind('qu-conc', 'concurrency', (t) => Math.min(MAX_CONCURRENCY, Math.max(1, Number(t.value) || 3)));
+    document.getElementById('qu-sort').addEventListener('change', (e) => {
+      settings.sortBy = e.target.value;
+      saveSettings();
+      buildView();
+      renderList();
+      renderTypeBar();
+      log('列表已按' + (SORT_LABELS[settings.sortBy] || '名称') + '排序');
+    });
     bind('qu-sub', 'withSubtitles', (t) => t.checked);
     bind('qu-dry', 'dryRun', (t) => t.checked);
     bind('qu-pwd', 'password', (t) => t.value);
@@ -1236,14 +1342,17 @@
     document.getElementById('qu-run').addEventListener('click', () => run().catch((e) => log(e.message, 'err')));
     document.getElementById('qu-redetect').addEventListener('click', () => redetect().catch((e) => log(e.message, 'err')));
     document.getElementById('qu-recheck').addEventListener('click', () => recheckCleanup().catch((e) => log(e.message, 'err')));
-    document.getElementById('qu-selall').addEventListener('click', () => {
-      document.querySelectorAll('#qu-list input[type=checkbox]').forEach((b) => { b.checked = true; });
-    });
+    document.getElementById('qu-selall').addEventListener('click', () => selectType('ALL'));
     document.getElementById('qu-selnone').addEventListener('click', () => {
+      state.typeFilter = '';
       document.querySelectorAll('#qu-list input[type=checkbox]').forEach((b) => { b.checked = false; });
+      renderTypeBar();
+    });
+    document.getElementById('qu-typerow').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-type]');
+      if (btn) selectType(btn.dataset.type);
     });
     document.getElementById('qu-stop').addEventListener('click', () => { state.abort = true; log('正在停止…', 'warn'); });
-    document.getElementById('qu-reload').addEventListener('click', () => location.reload());
   }
 
   function togglePanel(force) {
