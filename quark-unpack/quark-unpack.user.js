@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         📦 Quark Unpack - 夸克网盘压缩包一键整理
 // @namespace    https://github.com/liuyunss/browser-toolkit
-// @version      1.0.2
+// @version      1.0.3
 // @description  批量调用夸克网页端在线解压，把压缩包里的视频平铺到当前目录，自动清理中间文件夹与杂物
 // @author       liuyunss
 // @match        https://pan.quark.cn/*
@@ -442,6 +442,27 @@
     return exts.has(e) || (withSubs && SUBTITLE_EXT.includes(e));
   }
 
+  /** 归一化名字用于匹配「压缩包名 ↔ 解压产物文件夹名」 */
+  function normKey(s) {
+    return String(s).toLowerCase()
+      .replace(/\.(zip|rar|7z|tar|gz|bz2|xz|tgz|tbz2|txz|cab)$/, '')
+      .replace(/\.part\d+$/, '')
+      .replace(/\.\d{3}$/, '')
+      .replace(/[（(]\d+[）)]$/, '')
+      .trim();
+  }
+
+  /** 名字是否算「同一个包」：精确相等，或有足够长的公共前缀 */
+  function nameMatches(a, b) {
+    const k = normKey(a);
+    const n = normKey(b);
+    if (!k || !n) return false;
+    if (k === n) return true;
+    const short = k.length < n.length ? k : n;
+    const long = k.length < n.length ? n : k;
+    return short.length >= 4 && long.startsWith(short);
+  }
+
   /** 递归扫描解压出来的文件夹，收集目标文件 / 杂物 / 各级文件夹 */
   async function walk(fid, ctx, depth) {
     checkAbort();
@@ -486,28 +507,58 @@
     return s;
   }
 
-  /** 等待云端解压产物出现并稳定（顶层 + 最多 3 层子目录连续两次一致） */
-  async function waitForOutput(beforeFids) {
+  /**
+   * 等待并识别解压产物。
+   * 不能只靠「顶层新增 fid」：夸克解压时常复用同名文件夹（fid 不变），或任务完成后
+   * 顶层先出现文件夹、内容异步写入。因此双轨识别：
+   *   ① fid 新增的项；② 名字与已成功解压的包匹配的文件夹（含 fid 未变的）。
+   * 同时递归探测候选文件夹里是否已有目标文件，连续两轮一致才判定稳定。
+   * 返回 { after, dirs, files, targets, timeout }。
+   */
+  async function waitForOutput(beforeFids, groups, exts, withSubs) {
     const deadline = Date.now() + WAIT_TIMEOUT_MS;
     let lastSig = '';
     let stable = 0;
+    let best = null;
     while (Date.now() < deadline) {
       checkAbort();
       const after = await listDir(state.fid);
-      const fresh = after.filter((x) => !beforeFids.has(x.fid));
-      if (!fresh.length) { await sleep(POLL_INTERVAL_MS); continue; }
-      const sig = await treeSig(fresh, 3);
-      if (sig === lastSig) {
-        stable++;
-        if (stable >= 2) return { after, fresh };
-      } else {
-        stable = 0;
+      const newItems = after.filter((x) => !beforeFids.has(x.fid));
+      // 双轨：新增项 + 与成功包名匹配的文件夹（兼容 fid 复用）
+      const matchedDirs = after.filter((x) => x.dir && groups.some((g) => nameMatches(g.main.file_name, x.file_name)));
+      const dirsDedup = new Map();
+      newItems.filter((x) => x.dir).forEach((x) => dirsDedup.set(x.fid, x));
+      matchedDirs.forEach((x) => dirsDedup.set(x.fid, x));
+      const dirs = Array.from(dirsDedup.values());
+      const files = newItems.filter((x) => !x.dir);
+
+      // 递归探测这些文件夹里现有哪些目标文件，作为稳定性签名
+      const probe = { exts, withSubs, targets: [], others: [], folders: [], tooDeep: false };
+      for (const d of dirs) {
+        probe.folders.push(d);
+        await walk(d.fid, probe, 1);
       }
-      lastSig = sig;
+      for (const f of files) {
+        if (isTargetFile(f.file_name, exts, withSubs)) probe.targets.push(f);
+        else probe.others.push(f);
+      }
+      const sig = dirs.map((d) => d.fid).sort().join(',') + '|' +
+        probe.targets.map((t) => t.fid + ':' + t.size).sort().join(',');
+      best = { after, dirs, files, probe };
+      if (dirs.length || files.length) {
+        if (sig === lastSig) {
+          stable++;
+          if (stable >= 2) return Object.assign(best, { timeout: false });
+        } else {
+          stable = 0;
+        }
+        lastSig = sig;
+      }
       await sleep(POLL_INTERVAL_MS);
     }
-    const after = await listDir(state.fid);
-    return { after, fresh: after.filter((x) => !beforeFids.has(x.fid)), timeout: true };
+    return best
+      ? Object.assign(best, { timeout: true })
+      : { after: await listDir(state.fid), dirs: [], files: [], probe: null, timeout: true };
   }
 
   // ==================== 主流程 ====================
@@ -608,67 +659,41 @@
         return;
       }
 
-      // --- 2. 等待云端产物出现 ---
-      log('等待云端解压完成（最多 ' + (WAIT_TIMEOUT_MS / 1000) + ' 秒）…');
-      const { after, fresh, timeout } = await waitForOutput(beforeFids);
-      if (timeout && !fresh.length) {
-        log('超时且未检测到任何新文件，已停止整理，原压缩包全部保留', 'err');
+      // --- 2. 等待云端产物出现（自动轮询，无需手动刷新） ---
+      const exts = videoExtSet();
+      log('检测解压产物中（自动轮询，最多 ' + (WAIT_TIMEOUT_MS / 1000) + ' 秒，无需刷新页面）…');
+      const { dirs: freshDirs, files: freshFiles, probe, timeout } =
+        await waitForOutput(beforeFids, okGroups, exts, settings.withSubtitles);
+      if (timeout && !freshDirs.length && !freshFiles.length) {
+        log('超时且未检测到任何产物，已停止整理，原压缩包全部保留', 'err');
         return;
       }
       if (timeout) log('等待超时，按当前已出现的产物继续整理', 'warn');
 
-      // --- 3. 递归收集视频 / 杂物 / 中间文件夹 ---
-      const exts = videoExtSet();
-      const ctx = {
-        exts,
-        withSubs: settings.withSubtitles,
-        targets: [],
-        others: [],
-        folders: [],
-        tooDeep: false
+      // --- 3. 收集视频 / 杂物 / 中间文件夹 ---
+      const ctx = probe || {
+        exts, withSubs: settings.withSubtitles, targets: [], others: [], folders: [], tooDeep: false
       };
-      const freshDirs = fresh.filter((x) => x.dir);
-      const freshFiles = fresh.filter((x) => !x.dir);
-
-      for (const d of freshDirs) {
-        ctx.folders.push(d);
-        await walk(d.fid, ctx, 1);
-      }
+      // 直接落在当前目录的新视频：加入 taken 避免后面被重命名
       for (const f of freshFiles) {
         if (isTargetFile(f.file_name, exts, settings.withSubtitles)) {
           taken.add(String(f.file_name).toLowerCase());
           log('直接落在当前目录：' + f.file_name + '（无需移动）');
-        } else {
+        } else if (!ctx.others.some((o) => o.fid === f.fid)) {
           ctx.others.push(f);
         }
       }
       if (ctx.tooDeep) log('存在超过 ' + MAX_DEPTH + ' 层的嵌套目录，深层内容未处理', 'warn');
       log('扫描产物：目标文件 ' + ctx.targets.length + ' 个，杂物 ' + ctx.others.length + ' 个，中间文件夹 ' + ctx.folders.length + ' 个');
+      if (!ctx.targets.length) {
+        log('解压完成但暂未发现视频：可能云端仍在写入，或视频扩展名不在列表里。可稍后点「重新检测」再试，原包暂不删除', 'warn');
+      }
 
       // --- 4. 判断哪些组确实解压成功（没有把握的一律不删原包） ---
       // Folder names can be truncated / suffixed by Quark, so compare on a
       // normalized stem and require a meaningful common prefix. Never treat a
       // short substring match as confirmation (e.g. "a" inside "avatar").
-      const normKey = (s) => String(s).toLowerCase()
-        .replace(/\.(zip|rar|7z|tar|gz|bz2|xz|tgz|tbz2|txz|cab)$/, '')
-        .replace(/\.part\d+$/, '')
-        .replace(/\.\d{3}$/, '')
-        .replace(/[（(]\d+[）)]$/, '')
-        .trim();
-      const confirmed = okGroups.filter((g) => {
-        const key = normKey(g.key);
-        if (!key) return false;
-        return freshDirs.some((d) => {
-          const n = normKey(d.file_name);
-          if (!n) return false;
-          // exact stem match always counts (even for short names like "a.zip")
-          if (n === key) return true;
-          // prefix match only when the common part is long enough to be meaningful
-          const short = n.length < key.length ? n : key;
-          const long = n.length < key.length ? key : n;
-          return short.length >= 4 && long.startsWith(short);
-        });
-      });
+      const confirmed = okGroups.filter((g) => freshDirs.some((d) => nameMatches(g.main.file_name, d.file_name)));
 
       // --- 5. 平铺：改名避冲突后移动到当前目录 ---
       const movable = [];
@@ -734,13 +759,91 @@
     }
   }
 
+  /**
+   * 补救入口：只把当前目录里「已解压出来的文件夹」中的视频平铺出来，不再解压、不动原包。
+   * 用于解压已完成但自动整理没生效的场景。
+   */
+  async function redetect() {
+    if (state.running) return;
+    state.running = true;
+    state.abort = false;
+    setRunning(true);
+    try {
+      const exts = videoExtSet();
+      log('──────── 重新检测产物 ────────');
+      const items = await listDir(state.fid);
+      const taken = new Set(items.map((x) => String(x.file_name).toLowerCase()));
+      // 候选产物文件夹：名字含压缩包词干，或名字像「xxx 完结/全xx集/4K」等解压产物
+      const archiveStems = state.groups.map((g) => normKey(g.key)).filter(Boolean);
+      const dirs = items.filter((x) => x.dir && (
+        archiveStems.some((k) => nameMatches(k, x.file_name)) ||
+        /\d|4k|1080|720|完结|全集|全\d|第.+集|\[.*\]|【.*】/i.test(String(x.file_name))
+      ));
+      log('发现候选解压文件夹 ' + dirs.length + ' 个');
+      if (!dirs.length) {
+        log('没有识别到解压文件夹。若文件夹名不含数字/分辨率等特征，请在「视频扩展名」确认格式后重试', 'warn');
+        return;
+      }
+      const ctx = { exts, withSubs: settings.withSubtitles, targets: [], others: [], folders: [], tooDeep: false };
+      for (const d of dirs) {
+        ctx.folders.push(d);
+        await walk(d.fid, ctx, 1);
+      }
+      log('找到视频 ' + ctx.targets.length + ' 个');
+      if (!ctx.targets.length) {
+        log('这些文件夹里没有识别到视频，请检查「视频扩展名」设置', 'warn');
+        return;
+      }
+      if (settings.dryRun) {
+        ctx.targets.forEach((v) => log('[预览] 将移动：' + v.file_name));
+        log('预览结束，未做任何改动', 'ok');
+        return;
+      }
+      const movable = [];
+      for (const v of ctx.targets) {
+        checkAbort();
+        if (taken.has(String(v.file_name).toLowerCase())) {
+          const n = uniqueName(v.file_name, taken);
+          try {
+            await renameFile(v.fid, n);
+            v.file_name = n;
+            log('重名改名：' + v.file_name + ' → ' + n);
+          } catch (e) { log('改名失败，跳过：' + e.message, 'err'); continue; }
+        }
+        taken.add(String(v.file_name).toLowerCase());
+        movable.push(v);
+      }
+      if (movable.length) {
+        await moveFiles(movable.map((x) => x.fid), state.fid);
+        log('已平铺到当前目录：' + movable.length + ' 个', 'ok');
+      }
+      if (settings.cleanMode !== 'keepAll') {
+        const toDelete = ctx.others.map((x) => x.fid).concat(ctx.folders.slice().reverse().map((x) => x.fid));
+        if (toDelete.length) {
+          await deleteItems(toDelete);
+          log('中间文件夹与杂物已移入回收站：' + toDelete.length + ' 项', 'ok');
+        }
+      }
+      log('检测完成。原压缩包未改动；如需查看结果可点「刷新页面」', 'ok');
+    } catch (e) {
+      if (e.message === '__ABORT__') log('已手动停止，已完成的操作不会回滚', 'warn');
+      else log('重新检测中断：' + e.message, 'err');
+    } finally {
+      state.running = false;
+      state.abort = false;
+      setRunning(false);
+    }
+  }
+
   function setRunning(on) {
     const b = document.getElementById('qu-run');
     const s = document.getElementById('qu-stop');
     const r = document.getElementById('qu-rescan');
+    const rd = document.getElementById('qu-redetect');
     if (b) { b.disabled = on; b.textContent = on ? '整理中…' : '开始整理'; }
     if (s) s.disabled = !on;
     if (r) r.disabled = on;
+    if (rd) rd.disabled = on;
   }
 
   // ==================== UI ====================
@@ -819,6 +922,9 @@
       .qu-nav-btn:hover{background:#eff6ff;border-color:#bfdbfe;color:#1d4ed8}
       .qu-nav-up{background:#f1f5f9}
       .qu-nav-hint{color:#94a3b8;font-size:11px}
+      .qu-selrow{display:flex;align-items:center;gap:6px;color:#64748b;font-size:11px}
+      .qu-selrow span{flex:1}
+      .qu-mini{padding:2px 8px;font-size:11px;border-radius:6px}
       .qu-list{max-height:180px;overflow-y:auto;border:1px solid #f1f5f9;border-radius:9px;background:#f8fafc}
       .qu-item{display:flex;align-items:center;gap:8px;padding:7px 10px;border-bottom:1px solid #f1f5f9;cursor:pointer}
       .qu-item:last-child{border-bottom:0}
@@ -859,6 +965,11 @@
         </div>
         <div class="qu-summary" id="qu-summary">点击「重新扫描」开始</div>
         <div class="qu-nav" id="qu-nav"></div>
+        <div class="qu-selrow">
+          <span>压缩包（勾选来自本面板扫描，与网页上勾选无关）</span>
+          <button type="button" class="qu-btn qu-mini" id="qu-selall">全选</button>
+          <button type="button" class="qu-btn qu-mini" id="qu-selnone">全不选</button>
+        </div>
         <div class="qu-list" id="qu-list"><div class="qu-empty">尚未扫描</div></div>
         <details class="qu-adv">
           <summary>选项</summary>
@@ -883,6 +994,7 @@
         </details>
         <div class="qu-actions">
           <button class="qu-btn qu-primary" id="qu-run">开始整理</button>
+          <button class="qu-btn" id="qu-redetect" title="解压已完成但视频没移出来时，点这里只做整理">重新检测</button>
           <button class="qu-btn" id="qu-stop" disabled>停止</button>
           <button class="qu-btn" id="qu-reload">刷新页面</button>
         </div>
@@ -917,6 +1029,13 @@
       if (btn) enterFolder(btn.dataset.fid, btn.textContent.replace(/^📁\s*/, ''));
     });
     document.getElementById('qu-run').addEventListener('click', () => run().catch((e) => log(e.message, 'err')));
+    document.getElementById('qu-redetect').addEventListener('click', () => redetect().catch((e) => log(e.message, 'err')));
+    document.getElementById('qu-selall').addEventListener('click', () => {
+      document.querySelectorAll('#qu-list input[type=checkbox]').forEach((b) => { b.checked = true; });
+    });
+    document.getElementById('qu-selnone').addEventListener('click', () => {
+      document.querySelectorAll('#qu-list input[type=checkbox]').forEach((b) => { b.checked = false; });
+    });
     document.getElementById('qu-stop').addEventListener('click', () => { state.abort = true; log('正在停止…', 'warn'); });
     document.getElementById('qu-reload').addEventListener('click', () => location.reload());
   }
