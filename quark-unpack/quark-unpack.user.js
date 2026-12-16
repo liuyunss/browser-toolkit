@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         📦 Quark Unpack - 夸克网盘压缩包一键整理
 // @namespace    https://github.com/liuyunss/browser-toolkit
-// @version      1.0.3
+// @version      1.0.4
 // @description  批量调用夸克网页端在线解压，把压缩包里的视频平铺到当前目录，自动清理中间文件夹与杂物
 // @author       liuyunss
 // @match        https://pan.quark.cn/*
@@ -36,6 +36,7 @@
   const API_BASE = 'https://drive-pc.quark.cn/1/clouddrive';
   const PAGE_SIZE = 50;
   const BATCH_SIZE = 50;
+  const MAX_CONCURRENCY = 6;        // 并发上限，避免触发夸克接口限流
   const MAX_DEPTH = 12;             // 递归扫描解压目录的最大层数，防止异常嵌套
   const WAIT_TIMEOUT_MS = 120000;  // 等待云端解压产物出现的最长时间
   const POLL_INTERVAL_MS = 2000;
@@ -65,10 +66,12 @@
     withSubtitles: false,
     dryRun: false,
     password: '',
-    videoExt: DEFAULT_VIDEO_EXT.join(',')
+    videoExt: DEFAULT_VIDEO_EXT.join(','),
+    concurrency: 3
   }, saved);
 
   if (!CLEAN_MODES[settings.cleanMode]) settings.cleanMode = 'default';
+  settings.concurrency = Math.min(MAX_CONCURRENCY, Math.max(1, Number(settings.concurrency) || 3));
 
   function saveSettings() {
     GM_setValue(SETTINGS_KEY, JSON.stringify(settings));
@@ -98,6 +101,27 @@
     const out = [];
     for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
     return out;
+  }
+
+  /** 带并发上限的 map：结果按输入顺序返回；任一任务遇到「停止」会立即中断全部 */
+  async function mapLimit(items, limit, worker) {
+    const results = new Array(items.length);
+    const n = Math.max(1, Math.min(Number(limit) || 1, items.length || 1));
+    let next = 0;
+    async function runner() {
+      while (true) {
+        checkAbort();
+        const i = next++;
+        if (i >= items.length) return;
+        results[i] = await worker(items[i], i);
+      }
+    }
+    await Promise.all(Array.from({ length: n }, runner));
+    return results;
+  }
+
+  function concurrency() {
+    return Math.min(MAX_CONCURRENCY, Math.max(1, Number(settings.concurrency) || 3));
   }
 
   function extOf(name) {
@@ -280,7 +304,8 @@
   }
 
   async function moveFiles(fids, toPdirFid) {
-    for (const part of chunk(fids, BATCH_SIZE)) {
+    const parts = chunk(fids, BATCH_SIZE);
+    await mapLimit(parts, concurrency(), async (part) => {
       checkAbort();
       await api('POST', '/file/move', {
         action_type: 1,
@@ -288,7 +313,7 @@
         to_pdir_fid: toPdirFid,
         exclude_fids: []
       });
-    }
+    });
   }
 
   async function renameFile(fid, fileName) {
@@ -468,16 +493,15 @@
     checkAbort();
     if (depth > MAX_DEPTH) { ctx.tooDeep = true; return; }
     const items = await listDir(fid);
+    const dirs = items.filter((it) => it.dir);
+    // 先按层记录文件夹，保证父目录排在子目录前面（清理时倒序删除才安全）
+    ctx.folders.push(...dirs);
     for (const it of items) {
-      if (it.dir) {
-        ctx.folders.push(it);
-        await walk(it.fid, ctx, depth + 1);
-      } else if (isTargetFile(it.file_name, ctx.exts, ctx.withSubs)) {
-        ctx.targets.push(it);
-      } else {
-        ctx.others.push(it);
-      }
+      if (it.dir) continue;
+      if (isTargetFile(it.file_name, ctx.exts, ctx.withSubs)) ctx.targets.push(it);
+      else ctx.others.push(it);
     }
+    if (dirs.length) await mapLimit(dirs, concurrency(), (d) => walk(d.fid, ctx, depth + 1));
   }
 
   function uniqueName(name, taken) {
@@ -492,6 +516,41 @@
       i++;
     } while (taken.has(candidate.toLowerCase()) && i < 1000);
     return candidate;
+  }
+
+  /** 先同步分配好所有新文件名，再并发改名，避免并发下拿到同一个名字 */
+  function planMove(targets, taken) {
+    const movable = [];
+    const renames = [];
+    for (const v of targets) {
+      checkAbort();
+      const lower = String(v.file_name).toLowerCase();
+      if (taken.has(lower)) {
+        const n = uniqueName(v.file_name, taken);
+        renames.push({ fid: v.fid, from: v.file_name, to: n });
+        taken.add(n.toLowerCase());
+        movable.push(Object.assign({}, v, { file_name: n }));
+      } else {
+        taken.add(lower);
+        movable.push(v);
+      }
+    }
+    return { movable, renames };
+  }
+
+  async function applyRenames(renames) {
+    const failed = new Set();
+    await mapLimit(renames, concurrency(), async (r) => {
+      checkAbort();
+      try {
+        await renameFile(r.fid, r.to);
+        log('重名改名：' + r.from + ' → ' + r.to);
+      } catch (e) {
+        failed.add(r.fid);
+        log('改名失败，跳过：' + r.from + ' → ' + e.message, 'err');
+      }
+    });
+    return failed;
   }
 
   /** 递归生成产物签名：只比对 fid 和结构，包含子目录内容，避免云端还在写入时误判为稳定 */
@@ -534,10 +593,8 @@
 
       // 递归探测这些文件夹里现有哪些目标文件，作为稳定性签名
       const probe = { exts, withSubs, targets: [], others: [], folders: [], tooDeep: false };
-      for (const d of dirs) {
-        probe.folders.push(d);
-        await walk(d.fid, probe, 1);
-      }
+      probe.folders.push(...dirs);
+      await mapLimit(dirs, concurrency(), (d) => walk(d.fid, probe, 1));
       for (const f of files) {
         if (isTargetFile(f.file_name, exts, withSubs)) probe.targets.push(f);
         else probe.others.push(f);
@@ -609,6 +666,7 @@
     const mode = settings.cleanMode;
     log('──────── 开始整理 ────────');
     log('清理模式：' + (CLEAN_MODES[mode] || mode));
+    log('并发数：' + concurrency() + '（同时在处理的压缩包 / 目录数）');
     log('视频扩展名：' + settings.videoExt);
     if (settings.withSubtitles) log('字幕一并保留');
     if (settings.dryRun) log('仅预览模式：不会发起任何解压 / 移动 / 删除请求', 'warn');
@@ -627,11 +685,10 @@
       const beforeFids = new Set(before.map((x) => x.fid));
       const taken = new Set(before.map((x) => String(x.file_name).toLowerCase()));
 
-      // --- 1. 逐个发起在线解压 ---
-      const okGroups = [];
-      const failed = [];
-      for (const g of selected) {
-        checkAbort();
+      // --- 1. 并发发起在线解压（结果按输入顺序汇总，日志按完成先后输出） ---
+      const results = await mapLimit(selected, concurrency(), async (g, i) => {
+        // 轻微错峰，避免同一瞬间集中提交请求触发限流
+        if (i) await sleep(100 * (i % concurrency()));
         let done = false;
         let lastErr = '';
         for (let retry = 0; retry < 2 && !done; retry++) {
@@ -641,18 +698,16 @@
             if (taskId) await pollTask(taskId);
             done = true;
           } catch (e) {
+            if (e.message === '__ABORT__') throw e;
             lastErr = e.message;
           }
         }
-        if (done) {
-          okGroups.push(g);
-          log('提交解压：' + g.main.file_name + (g.isVolume ? '（' + g.parts.length + ' 卷）' : ''), 'ok');
-        } else {
-          failed.push({ name: g.main.file_name, reason: lastErr });
-          log('解压失败：' + g.main.file_name + ' → ' + lastErr, 'err');
-        }
-        await sleep(300);
-      }
+        if (done) log('提交解压：' + g.main.file_name + (g.isVolume ? '（' + g.parts.length + ' 卷）' : ''), 'ok');
+        else log('解压失败：' + g.main.file_name + ' → ' + lastErr, 'err');
+        return { g, done, lastErr };
+      });
+      const okGroups = results.filter((r) => r.done).map((r) => r.g);
+      const failed = results.filter((r) => !r.done).map((r) => ({ name: r.g.main.file_name, reason: r.lastErr }));
 
       if (!okGroups.length) {
         log('没有任何压缩包解压成功，已停止，原文件全部保留', 'err');
@@ -695,24 +750,10 @@
       // short substring match as confirmation (e.g. "a" inside "avatar").
       const confirmed = okGroups.filter((g) => freshDirs.some((d) => nameMatches(g.main.file_name, d.file_name)));
 
-      // --- 5. 平铺：改名避冲突后移动到当前目录 ---
-      const movable = [];
-      for (const v of ctx.targets) {
-        checkAbort();
-        if (taken.has(String(v.file_name).toLowerCase())) {
-          const n = uniqueName(v.file_name, taken);
-          try {
-            await renameFile(v.fid, n);
-            log('重名改名：' + v.file_name + ' → ' + n);
-            v.file_name = n;
-          } catch (e) {
-            log('改名失败，跳过：' + v.file_name + ' → ' + e.message, 'err');
-            continue;
-          }
-        }
-        taken.add(String(v.file_name).toLowerCase());
-        movable.push(v);
-      }
+      // --- 5. 平铺：先同步分配新名字，再并发改名，最后批量移动 ---
+      const plan = planMove(ctx.targets, taken);
+      const failedRename = await applyRenames(plan.renames);
+      const movable = plan.movable.filter((v) => !failedRename.has(v.fid));
       if (movable.length) {
         await moveFiles(movable.map((x) => x.fid), state.fid);
         log('已平铺到当前目录：' + movable.length + ' 个文件', 'ok');
@@ -785,10 +826,8 @@
         return;
       }
       const ctx = { exts, withSubs: settings.withSubtitles, targets: [], others: [], folders: [], tooDeep: false };
-      for (const d of dirs) {
-        ctx.folders.push(d);
-        await walk(d.fid, ctx, 1);
-      }
+      ctx.folders.push(...dirs);
+      await mapLimit(dirs, concurrency(), (d) => walk(d.fid, ctx, 1));
       log('找到视频 ' + ctx.targets.length + ' 个');
       if (!ctx.targets.length) {
         log('这些文件夹里没有识别到视频，请检查「视频扩展名」设置', 'warn');
@@ -799,20 +838,9 @@
         log('预览结束，未做任何改动', 'ok');
         return;
       }
-      const movable = [];
-      for (const v of ctx.targets) {
-        checkAbort();
-        if (taken.has(String(v.file_name).toLowerCase())) {
-          const n = uniqueName(v.file_name, taken);
-          try {
-            await renameFile(v.fid, n);
-            v.file_name = n;
-            log('重名改名：' + v.file_name + ' → ' + n);
-          } catch (e) { log('改名失败，跳过：' + e.message, 'err'); continue; }
-        }
-        taken.add(String(v.file_name).toLowerCase());
-        movable.push(v);
-      }
+      const plan = planMove(ctx.targets, taken);
+      const failedRename = await applyRenames(plan.renames);
+      const movable = plan.movable.filter((v) => !failedRename.has(v.fid));
       if (movable.length) {
         await moveFiles(movable.map((x) => x.fid), state.fid);
         log('已平铺到当前目录：' + movable.length + ' 个', 'ok');
@@ -981,6 +1009,16 @@
                 <option value="keepAll">全保留（只把视频移出来）</option>
               </select>
             </label>
+            <label>并发数（越大越快，过高可能触发限流）
+              <select id="qu-conc">
+                <option value="1">1（最稳）</option>
+                <option value="2">2</option>
+                <option value="3">3（默认）</option>
+                <option value="4">4</option>
+                <option value="5">5</option>
+                <option value="6">6（最快）</option>
+              </select>
+            </label>
             <label><input type="checkbox" id="qu-sub" /> 字幕一并移出来（srt/ass/ssa 等）</label>
             <label><input type="checkbox" id="qu-dry" /> 仅预览，不做任何改动</label>
             <label>统一解压密码
@@ -1004,6 +1042,7 @@
 
     // 回填设置
     document.getElementById('qu-mode').value = CLEAN_MODES[settings.cleanMode] ? settings.cleanMode : 'default';
+    document.getElementById('qu-conc').value = String(concurrency());
     document.getElementById('qu-sub').checked = !!settings.withSubtitles;
     document.getElementById('qu-dry').checked = !!settings.dryRun;
     document.getElementById('qu-pwd').value = settings.password || '';
@@ -1016,6 +1055,7 @@
       });
     };
     bind('qu-mode', 'cleanMode', (t) => t.value);
+    bind('qu-conc', 'concurrency', (t) => Math.min(MAX_CONCURRENCY, Math.max(1, Number(t.value) || 3)));
     bind('qu-sub', 'withSubtitles', (t) => t.checked);
     bind('qu-dry', 'dryRun', (t) => t.checked);
     bind('qu-pwd', 'password', (t) => t.value);
