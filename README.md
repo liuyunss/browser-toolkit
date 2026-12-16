@@ -13,6 +13,7 @@
 | [form-save](./form-save/) | 💾 表单自动保存与恢复 | [安装脚本](https://raw.githubusercontent.com/liuyunss/browser-toolkit/main/form-save/form-save.user.js) |
 | [cookie-clip](./cookie-clip/) | 🍪 Cookie 一键复制 | [安装脚本](https://raw.githubusercontent.com/liuyunss/browser-toolkit/main/cookie-clip/cookie-clip.user.js) |
 | [magnet-preview](./magnet-preview/) | 🧲 磁力链接预览 | [安装脚本](https://raw.githubusercontent.com/liuyunss/browser-toolkit/main/magnet-preview/magnet-preview.user.js) |
+| [quark-unpack](./quark-unpack/) | 📦 夸克网盘压缩包一键解压整理 | [安装脚本](https://raw.githubusercontent.com/liuyunss/browser-toolkit/main/quark-unpack/quark-unpack.user.js) |
 
 ---
 
@@ -46,6 +47,7 @@ browser-toolkit/
 ├── cookie-clip/              # Cookie 一键复制脚本
 ├── magnet-preview/           # 磁力链接预览脚本
 ├── form-save/                # 表单保存脚本（开发中）
+├── quark-unpack/             # 夸克网盘压缩包一键解压整理脚本
 └── plans/                    # 设计文档
 ```
 
