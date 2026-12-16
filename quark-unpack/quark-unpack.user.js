@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         📦 Quark Unpack - 夸克网盘压缩包一键整理
 // @namespace    https://github.com/liuyunss/browser-toolkit
-// @version      1.0.1
+// @version      1.0.2
 // @description  批量调用夸克网页端在线解压，把压缩包里的视频平铺到当前目录，自动清理中间文件夹与杂物
 // @author       liuyunss
 // @match        https://pan.quark.cn/*
@@ -80,6 +80,8 @@
     sniffFid: '',
     sniffUrl: '',
     groups: [],
+    lastItems: [],
+    autoEntered: new Set(),
     running: false,
     abort: false,
     channel: '',
@@ -356,6 +358,24 @@
     }
   }
 
+  /** 从页面面包屑读当前目录名，用于纠正「嗅探到父目录 FID」的情况 */
+  function pageDirName() {
+    try {
+      const sels = ['[class*="breadcrumb"]', '[class*="crumb"]', '[class*="bread"]', '[class*="nav-path"]'];
+      for (const sel of sels) {
+        const roots = document.querySelectorAll(sel);
+        for (const r of roots) {
+          const leaves = Array.from(r.querySelectorAll('*')).filter((n) => !n.children.length && String(n.textContent || '').trim());
+          for (let i = leaves.length - 1; i >= 0; i--) {
+            const t = String(leaves[i].textContent).trim();
+            if (t && t.length <= 80 && !/^[\/›>]+$/.test(t)) return t;
+          }
+        }
+      }
+    } catch (e) { /* ignore */ }
+    return '';
+  }
+
   function detectFid() {
     if (state.sniffFid && state.sniffUrl === location.href) return state.sniffFid;
     const s = location.href;
@@ -363,6 +383,22 @@
     if (m) return m[1];
     if (/\/list\/all\/?(?:[?#]|$)/i.test(s)) return '0';
     return '';
+  }
+
+  /**
+   * 若嗅探到的是父目录（列出来的第一项正好是页面面包屑上的目录名），自动进入该子目录。
+   * 避免用户打开了 deeper 目录，脚本却停在上一层扫出 0 组。
+   */
+  function autoEnterCurrentDir(items) {
+    if (state.groups.length || state.autoEntered.has(state.fid)) return false;
+    const name = pageDirName();
+    if (!name) return false;
+    const hit = items.find((x) => x && x.dir === true && String(x.file_name) === name);
+    if (!hit || !hit.fid || hit.fid === state.fid) return false;
+    state.autoEntered.add(hit.fid);
+    log('检测到页面位于「' + name + '」，自动进入该目录', 'ok');
+    enterFolder(hit.fid, name);
+    return true;
   }
 
   // ==================== 压缩包 / 视频识别 ====================
@@ -487,15 +523,18 @@
     input.value = fid;
     state.rawSample = null;
     const items = await listDir(fid);
+    state.lastItems = items;
     state.groups = groupArchives(items);
     renderList();
+    renderNav();
     document.getElementById('qu-summary').textContent =
       '当前目录 ' + items.length + ' 项，识别到 ' + state.groups.length + ' 组压缩包' +
       (state.groups.some((g) => g.isVolume) ? '（含分卷组）' : '');
     log('扫描完成：' + state.groups.length + ' 组压缩包，请求通道 ' + (state.channel || 'fetch'));
+    if (!state.groups.length && autoEnterCurrentDir(items)) return true;
     if (!state.groups.length) {
       log('诊断·列表原始样本：' + JSON.stringify(state.rawSample || []).slice(0, 700), 'warn');
-      log('没有找到 zip / rar / 7z / tar 等压缩包', 'warn');
+      log('没有找到 zip / rar / 7z / tar 等压缩包；若当前在子文件夹，请在上方「目录」里点进去再扫描', 'warn');
     }
     return true;
   }
@@ -705,6 +744,36 @@
   }
 
   // ==================== UI ====================
+  /** 目录导航：列出当前层子文件夹，点一下进入；失败时也能手动点对目录 */
+  function renderNav() {
+    const box = document.getElementById('qu-nav');
+    if (!box) return;
+    const dirs = state.lastItems.filter((x) => x && x.dir === true);
+    const parentFid = state.lastItems.find((x) => x && x.pdir_fid)?.pdir_fid;
+    if (!dirs.length && !parentFid) {
+      box.innerHTML = '<span class="qu-nav-hint">（当前层没有子文件夹）</span>';
+      return;
+    }
+    const parts = [];
+    if (parentFid && parentFid !== state.fid) {
+      parts.push('<button type="button" class="qu-nav-btn qu-nav-up" data-fid="' + esc(parentFid) + '">↑ 上级</button>');
+    }
+    dirs.forEach((d) => {
+      parts.push('<button type="button" class="qu-nav-btn" data-fid="' + esc(d.fid) + '" title="' + esc(d.file_name) + '">📁 ' + esc(d.file_name) + '</button>');
+    });
+    box.innerHTML = parts.join('');
+  }
+
+  function enterFolder(fid, name) {
+    if (!fid) return;
+    state.fid = fid;
+    state.groups = [];
+    const input = document.getElementById('qu-fid');
+    if (input) input.value = fid;
+    log('进入目录：' + (name || fid), 'ok');
+    scan().catch((e) => log(e.message, 'err'));
+  }
+
   function renderList() {
     const box = document.getElementById('qu-list');
     if (!state.groups.length) {
@@ -745,6 +814,11 @@
       .qu-primary{background:#2563eb;border-color:#2563eb;color:#fff;font-weight:600}
       .qu-primary:hover{background:#1d4ed8}
       .qu-summary{background:#f8fafc;border:1px solid #f1f5f9;border-radius:9px;padding:8px 10px;color:#64748b;font-size:12px}
+      .qu-nav{display:flex;flex-wrap:wrap;gap:6px;max-height:76px;overflow-y:auto;padding:2px 0}
+      .qu-nav-btn{max-width:100%;padding:4px 9px;border:1px solid #e2e8f0;background:#fff;color:#475569;border-radius:14px;font-size:11px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+      .qu-nav-btn:hover{background:#eff6ff;border-color:#bfdbfe;color:#1d4ed8}
+      .qu-nav-up{background:#f1f5f9}
+      .qu-nav-hint{color:#94a3b8;font-size:11px}
       .qu-list{max-height:180px;overflow-y:auto;border:1px solid #f1f5f9;border-radius:9px;background:#f8fafc}
       .qu-item{display:flex;align-items:center;gap:8px;padding:7px 10px;border-bottom:1px solid #f1f5f9;cursor:pointer}
       .qu-item:last-child{border-bottom:0}
@@ -784,6 +858,7 @@
           <button class="qu-btn" id="qu-rescan">重新扫描</button>
         </div>
         <div class="qu-summary" id="qu-summary">点击「重新扫描」开始</div>
+        <div class="qu-nav" id="qu-nav"></div>
         <div class="qu-list" id="qu-list"><div class="qu-empty">尚未扫描</div></div>
         <details class="qu-adv">
           <summary>选项</summary>
@@ -837,6 +912,10 @@
     fab.addEventListener('click', () => togglePanel());
     document.getElementById('qu-x').addEventListener('click', () => togglePanel(false));
     document.getElementById('qu-rescan').addEventListener('click', () => scan().catch((e) => log(e.message, 'err')));
+    document.getElementById('qu-nav').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-fid]');
+      if (btn) enterFolder(btn.dataset.fid, btn.textContent.replace(/^📁\s*/, ''));
+    });
     document.getElementById('qu-run').addEventListener('click', () => run().catch((e) => log(e.message, 'err')));
     document.getElementById('qu-stop').addEventListener('click', () => { state.abort = true; log('正在停止…', 'warn'); });
     document.getElementById('qu-reload').addEventListener('click', () => location.reload());
