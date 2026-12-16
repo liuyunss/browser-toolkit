@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         📦 Quark Unpack - 夸克网盘压缩包一键整理
 // @namespace    https://github.com/liuyunss/browser-toolkit
-// @version      1.0.4
+// @version      1.0.5
 // @description  批量调用夸克网页端在线解压，把压缩包里的视频平铺到当前目录，自动清理中间文件夹与杂物
 // @author       liuyunss
 // @match        https://pan.quark.cn/*
@@ -88,7 +88,9 @@
     running: false,
     abort: false,
     channel: '',
-    panelOpen: false
+    panelOpen: false,
+    logStick: true,          // 日志是否跟随底部；用户往上翻时自动停止跟随
+    pendingCleanup: new Set() // 本轮尝试清理过的 fid，供「复核清理」重试
   };
 
   // ==================== 小工具 ====================
@@ -133,6 +135,22 @@
     return new Set(settings.videoExt.split(/[,，\s]+/).map((s) => s.trim().toLowerCase().replace(/^\./, '')).filter(Boolean));
   }
 
+  /** 按文件类型统计当前目录，比单纯「N 项」更有用 */
+  function fileTypeStats(items) {
+    const exts = videoExtSet();
+    const subs = new Set(SUBTITLE_EXT);
+    const out = { video: 0, archive: 0, subtitle: 0, folder: 0, other: 0 };
+    items.forEach((x) => {
+      if (x.dir) { out.folder++; return; }
+      const e = extOf(x.file_name);
+      if (ARCHIVE_EXT.includes(e)) out.archive++;
+      else if (exts.has(e)) out.video++;
+      else if (subs.has(e)) out.subtitle++;
+      else out.other++;
+    });
+    return out;
+  }
+
   function fmtSize(n) {
     const v = Number(n) || 0;
     if (v < 1024) return v + ' B';
@@ -146,8 +164,13 @@
     if (!el) return;
     const t = new Date().toLocaleTimeString('zh-CN', { hour12: false });
     const prefix = kind === 'ok' ? '✅' : kind === 'err' ? '❌' : kind === 'warn' ? '⚠️' : '·';
+    const stick = state.logStick !== false;
     el.textContent += `[${t}] ${prefix} ${msg}\n`;
-    el.scrollTop = el.scrollHeight;
+    // 限制日志长度，避免长时间运行把面板撑大 / 拖慢渲染
+    const lines = el.textContent.split('\n');
+    if (lines.length > 400) el.textContent = lines.slice(-400).join('\n');
+    // 用户手动往上翻看历史时不再强制拉回底部
+    if (stick) el.scrollTop = el.scrollHeight;
   }
 
   function checkAbort() {
@@ -321,6 +344,7 @@
   }
 
   async function deleteItems(fids) {
+    fids.forEach((f) => state.pendingCleanup.add(f));
     for (const part of chunk(fids, BATCH_SIZE)) {
       checkAbort();
       await api('POST', '/file/delete', {
@@ -635,9 +659,11 @@
     state.groups = groupArchives(items);
     renderList();
     renderNav();
+    const st = fileTypeStats(items);
     document.getElementById('qu-summary').textContent =
-      '当前目录 ' + items.length + ' 项，识别到 ' + state.groups.length + ' 组压缩包' +
-      (state.groups.some((g) => g.isVolume) ? '（含分卷组）' : '');
+      '文件类型：视频 ' + st.video + '｜压缩包 ' + st.archive + ' 个 / ' + state.groups.length + ' 组' +
+      (state.groups.some((g) => g.isVolume) ? '（含分卷）' : '') +
+      '｜字幕 ' + st.subtitle + '｜文件夹 ' + st.folder + '｜其他 ' + st.other;
     log('扫描完成：' + state.groups.length + ' 组压缩包，请求通道 ' + (state.channel || 'fetch'));
     if (!state.groups.length && autoEnterCurrentDir(items)) return true;
     if (!state.groups.length) {
@@ -679,6 +705,7 @@
 
     state.running = true;
     state.abort = false;
+    state.pendingCleanup.clear(); // 本轮清理清单重新开始，供事后复核
     setRunning(true);
     try {
       const before = await listDir(state.fid);
@@ -744,13 +771,7 @@
         log('解压完成但暂未发现视频：可能云端仍在写入，或视频扩展名不在列表里。可稍后点「重新检测」再试，原包暂不删除', 'warn');
       }
 
-      // --- 4. 判断哪些组确实解压成功（没有把握的一律不删原包） ---
-      // Folder names can be truncated / suffixed by Quark, so compare on a
-      // normalized stem and require a meaningful common prefix. Never treat a
-      // short substring match as confirmation (e.g. "a" inside "avatar").
-      const confirmed = okGroups.filter((g) => freshDirs.some((d) => nameMatches(g.main.file_name, d.file_name)));
-
-      // --- 5. 平铺：先同步分配新名字，再并发改名，最后批量移动 ---
+      // --- 4. 平铺：先同步分配新名字，再并发改名，最后批量移动 ---
       const plan = planMove(ctx.targets, taken);
       const failedRename = await applyRenames(plan.renames);
       const movable = plan.movable.filter((v) => !failedRename.has(v.fid));
@@ -759,6 +780,19 @@
         log('已平铺到当前目录：' + movable.length + ' 个文件', 'ok');
       } else if (ctx.targets.length) {
         log('没有可移动的视频文件', 'warn');
+      }
+
+      // --- 5. 判断哪些组确实解压成功 ---
+      // 文件夹名可能被夸克截断 / 加后缀，不能只看顶层新增项；只要产物文件夹
+      // 或已平铺出来的视频能对应到包名就算确认。只有一组且已有视频时，归属明确。
+      const allDirNames = ctx.folders.map((d) => d.file_name);
+      const confirmed = okGroups.filter((g) =>
+        freshDirs.some((d) => nameMatches(g.main.file_name, d.file_name)) ||
+        allDirNames.some((n) => nameMatches(g.main.file_name, n))
+      );
+      if (!confirmed.length && okGroups.length === 1 && movable.length) {
+        confirmed.push(okGroups[0]);
+        log('产物文件夹名与包名不一致，但只有一组且已成功平铺，按该组确认', 'warn');
       }
 
       // --- 6. 清理（全部进回收站，可恢复） ---
@@ -784,6 +818,7 @@
       if (unconfirmed.length) {
         unconfirmed.forEach((g) => log('未能确认产物，原包保留：' + g.main.file_name, 'warn'));
       }
+      await verifyCleanup('整理');
 
       // --- 7. 汇总 ---
       log('──────── 整理完成 ────────');
@@ -801,13 +836,15 @@
   }
 
   /**
-   * 补救入口：只把当前目录里「已解压出来的文件夹」中的视频平铺出来，不再解压、不动原包。
+   * 补救入口：只把当前目录里「已解压出来的文件夹」中的视频平铺出来，不再重新解压。
+   * 原压缩包按清理模式处理：默认档会删掉与产物文件夹对应的原包，其余档保留。
    * 用于解压已完成但自动整理没生效的场景。
    */
   async function redetect() {
     if (state.running) return;
     state.running = true;
     state.abort = false;
+    state.pendingCleanup.clear();
     setRunning(true);
     try {
       const exts = videoExtSet();
@@ -852,10 +889,63 @@
           log('中间文件夹与杂物已移入回收站：' + toDelete.length + ' 项', 'ok');
         }
       }
-      log('检测完成。原压缩包未改动；如需查看结果可点「刷新页面」', 'ok');
+      // 重新检测也按清理模式处理原压缩包，不再一律保留
+      if (settings.cleanMode === 'default') {
+        const groups = groupArchives(items);
+        const matched = groups.filter((g) => dirs.some((d) => nameMatches(g.main.file_name, d.file_name)));
+        const archiveFids = matched.reduce((a, g) => a.concat(g.parts.map((p) => p.fid)), []);
+        if (archiveFids.length) {
+          await deleteItems(archiveFids);
+          log('原压缩包已移入回收站：' + archiveFids.length + ' 个', 'ok');
+        } else {
+          log('未能把候选文件夹对应到原压缩包，原包保留（防误删）', 'warn');
+        }
+      } else if (settings.cleanMode === 'keepArchives') {
+        log('保留原压缩包模式：原包不动');
+      }
+      await verifyCleanup('重新检测');
+      log('检测完成。如页面还显示旧文件，点「刷新页面」查看；误删可在回收站恢复', 'ok');
     } catch (e) {
       if (e.message === '__ABORT__') log('已手动停止，已完成的操作不会回滚', 'warn');
       else log('重新检测中断：' + e.message, 'err');
+    } finally {
+      state.running = false;
+      state.abort = false;
+      setRunning(false);
+    }
+  }
+
+  /** 清理后复核：真实列一次目录，确认待清理项确实不在了 */
+  async function verifyCleanup(label) {
+    if (!state.pendingCleanup.size) return;
+    const now = new Map((await listDir(state.fid)).map((x) => [x.fid, x]));
+    const left = Array.from(state.pendingCleanup).filter((f) => now.has(f));
+    if (!left.length) {
+      log(label + '复核：待清理项已全部移入回收站', 'ok');
+    } else {
+      log(label + '复核：仍有 ' + left.length + ' 项在当前目录（可能接口延迟，点「复核清理」重试）', 'warn');
+    }
+  }
+
+  /** 用户手动复核：把还没真正消失的项再删一次 */
+  async function recheckCleanup() {
+    if (state.running) return;
+    if (!state.pendingCleanup.size) { log('没有待复核的清理项'); return; }
+    state.running = true;
+    state.abort = false;
+    setRunning(true);
+    try {
+      const now = new Map((await listDir(state.fid)).map((x) => [x.fid, x]));
+      const left = Array.from(state.pendingCleanup).filter((f) => now.has(f));
+      if (!left.length) {
+        log('复核：待清理项都已不在当前目录', 'ok');
+      } else {
+        await deleteItems(left);
+        log('复核清理：又移入回收站 ' + left.length + ' 项', 'ok');
+      }
+      state.pendingCleanup.clear();
+    } catch (e) {
+      log('复核清理中断：' + e.message, 'err');
     } finally {
       state.running = false;
       state.abort = false;
@@ -868,10 +958,12 @@
     const s = document.getElementById('qu-stop');
     const r = document.getElementById('qu-rescan');
     const rd = document.getElementById('qu-redetect');
+    const rc = document.getElementById('qu-recheck');
     if (b) { b.disabled = on; b.textContent = on ? '整理中…' : '开始整理'; }
     if (s) s.disabled = !on;
     if (r) r.disabled = on;
     if (rd) rd.disabled = on;
+    if (rc) rc.disabled = on;
   }
 
   // ==================== UI ====================
@@ -968,7 +1060,7 @@
       .qu-opts select,.qu-opts input[type=text],.qu-opts input[type=password]{width:100%;padding:5px 8px;border:1px solid #e2e8f0;border-radius:7px;font-size:12px;color:#334155;outline:none}
       .qu-hint{color:#94a3b8;font-size:11px;line-height:1.5;margin:0}
       .qu-actions{display:flex;gap:8px}
-      .qu-log{margin:0;background:#0f172a;color:#cbd5e1;border-radius:9px;padding:10px;font:11px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;max-height:190px;overflow:auto;white-space:pre-wrap;word-break:break-all}
+      .qu-log{margin:0;background:#0f172a;color:#cbd5e1;border-radius:9px;padding:10px;font:11px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;height:150px;flex:0 0 150px;min-height:0;overflow:auto;white-space:pre-wrap;word-break:break-all}
     `.trim());
 
     const fab = document.createElement('div');
@@ -1027,12 +1119,13 @@
             <label>视频扩展名（逗号分隔）
               <input id="qu-ext" type="text" />
             </label>
-            <p class="qu-hint">解压走网页端自带的在线解压接口；删除统一进网盘回收站，可恢复。<br>执行期间请不要在当前目录手动增删文件。</p>
+            <p class="qu-hint">解压走网页端自带的在线解压接口；删除统一进网盘回收站，可恢复。执行期间请不要在当前目录手动增删文件。<br>「重新检测」也按上面的清理模式处理原包；日志框可往上翻，翻看时不会自动拉回底部。</p>
           </div>
         </details>
         <div class="qu-actions">
           <button class="qu-btn qu-primary" id="qu-run">开始整理</button>
           <button class="qu-btn" id="qu-redetect" title="解压已完成但视频没移出来时，点这里只做整理">重新检测</button>
+          <button class="qu-btn" id="qu-recheck" title="清理后复核，删除仍未消失的残留项">复核清理</button>
           <button class="qu-btn" id="qu-stop" disabled>停止</button>
           <button class="qu-btn" id="qu-reload">刷新页面</button>
         </div>
@@ -1061,6 +1154,11 @@
     bind('qu-pwd', 'password', (t) => t.value);
     bind('qu-ext', 'videoExt', (t) => t.value);
 
+    const logEl = document.getElementById('qu-log');
+    logEl.addEventListener('scroll', () => {
+      state.logStick = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 40;
+    });
+
     fab.addEventListener('click', () => togglePanel());
     document.getElementById('qu-x').addEventListener('click', () => togglePanel(false));
     document.getElementById('qu-rescan').addEventListener('click', () => scan().catch((e) => log(e.message, 'err')));
@@ -1070,6 +1168,7 @@
     });
     document.getElementById('qu-run').addEventListener('click', () => run().catch((e) => log(e.message, 'err')));
     document.getElementById('qu-redetect').addEventListener('click', () => redetect().catch((e) => log(e.message, 'err')));
+    document.getElementById('qu-recheck').addEventListener('click', () => recheckCleanup().catch((e) => log(e.message, 'err')));
     document.getElementById('qu-selall').addEventListener('click', () => {
       document.querySelectorAll('#qu-list input[type=checkbox]').forEach((b) => { b.checked = true; });
     });
