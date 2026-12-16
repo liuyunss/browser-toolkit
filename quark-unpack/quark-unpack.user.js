@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         📦 Quark Unpack - 夸克网盘压缩包一键整理
 // @namespace    https://github.com/liuyunss/browser-toolkit
-// @version      1.0.0
+// @version      1.0.1
 // @description  批量调用夸克网页端在线解压，把压缩包里的视频平铺到当前目录，自动清理中间文件夹与杂物
 // @author       liuyunss
 // @match        https://pan.quark.cn/*
@@ -197,6 +197,21 @@
     return data;
   }
 
+  /** 兼容不同版本 / 网页端返回的文件对象结构，统一成 { fid, file_name, dir } */
+  function normFile(x) {
+    if (!x || typeof x !== 'object') return null;
+    const extra = (x.file && typeof x.file === 'object') ? x.file : {};
+    const o = Object.assign({}, x, extra);
+    const rawName = o.file_name ?? o.filename ?? o.fileName ?? o.name ?? o.file_name_re ?? '';
+    const d = o.dir ?? x.dir;
+    const isDir = d === true || d === 1 || d === '1' || d === 'true';
+    return Object.assign({}, o, {
+      fid: String(o.fid ?? ''),
+      file_name: String(rawName),
+      dir: isDir
+    });
+  }
+
   async function listDir(fid) {
     const all = [];
     let page = 1;
@@ -214,7 +229,17 @@
         fetch_risk_file_name: '1'
       });
       const list = (d.data && d.data.list) || [];
-      all.push(...list);
+      // 只在解析结果为空时留原始样本，便于定位真实返回结构
+      if (page === 1 && list.length && !state.rawSample) {
+        state.rawSample = list.slice(0, 3).map((x) => ({
+          keys: x && typeof x === 'object' ? Object.keys(x).slice(0, 20) : [],
+          file_name: x && x.file_name,
+          name: x && x.name,
+          dir: x && x.dir,
+          dirType: x && typeof x.dir
+        }));
+      }
+      all.push(...list.map(normFile).filter(Boolean));
       if (d.metadata && typeof d.metadata._total === 'number') total = d.metadata._total;
       if (!list.length || list.length < PAGE_SIZE) break;
       page++;
@@ -460,6 +485,7 @@
     }
     state.fid = fid;
     input.value = fid;
+    state.rawSample = null;
     const items = await listDir(fid);
     state.groups = groupArchives(items);
     renderList();
@@ -467,7 +493,10 @@
       '当前目录 ' + items.length + ' 项，识别到 ' + state.groups.length + ' 组压缩包' +
       (state.groups.some((g) => g.isVolume) ? '（含分卷组）' : '');
     log('扫描完成：' + state.groups.length + ' 组压缩包，请求通道 ' + (state.channel || 'fetch'));
-    if (!state.groups.length) log('没有找到 zip / rar / 7z / tar 等压缩包', 'warn');
+    if (!state.groups.length) {
+      log('诊断·列表原始样本：' + JSON.stringify(state.rawSample || []).slice(0, 700), 'warn');
+      log('没有找到 zip / rar / 7z / tar 等压缩包', 'warn');
+    }
     return true;
   }
 
